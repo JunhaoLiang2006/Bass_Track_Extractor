@@ -4,4 +4,3 @@ scipy>=1.10
 soundfile>=0.12.1
 tensorboard>=2.14
 imageio-ffmpeg>=0.5
-matplotlib>=3.7

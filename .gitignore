@@ -1,4 +1,5 @@
-# Whitelist: ignore everything at the top level, then allow only source code and docs.
+# Whitelist: ignore everything at the top level, then allow only the code needed to
+# train the model and to run it (extraction), the final model weights, and the project files.
 /*
 
 # Project files
@@ -6,27 +7,38 @@
 !/README.md
 !/requirements.txt
 
-# Core pipeline
-!/model.py
+# Training: audio I/O and constants, data and augmentation, network, losses, training loop
+!/audio.py
 !/data.py
+!/model.py
+!/metrics.py
 !/train.py
-!/extract.py
-!/baseline.py
 
-# Report helpers
-!/make_report_figures.py
-!/get_dataset_stats.py
+# Running the model: command-line extraction, the batch extractor app and its build script
+!/extract.py
+!/batch_extract.py
+!/build_exe.ps1
+
+# The final model: weights of the three U-Nets (about 33 MB each), allowed again below
+!/models/
 
 # Already excluded by the whitelist; listed here so the intent is explicit.
-# Claude outputs/ holds generated reports; v2/ is a rewrite still being tested
-# locally; cache/ holds about 12 GB of audio that data.py can rebuild; runs/
-# holds checkpoints and logs; listening/ holds copyrighted audio.
-/Claude outputs/
-/v2/
-/cache/
-/runs/
-/listening/
+# dev/ holds everything kept local: plotting, evaluation and CV scripts, results, runs
+# (checkpoints, logs), the report, audio caches and build files.
+/dev/
+# The built app (about 330 MB, over GitHub's 100 MB file limit): published as a GitHub Release asset
+/BassExtractor.exe
 
 # Never commit these, even inside allowed folders
 __pycache__/
 *.py[cod]
+*.pt
+*.wav
+*.tmp
+*.spec
+events.out.tfevents.*
+
+# ...except the final model weights
+!/models/combo_s42.pt
+!/models/combo_s7.pt
+!/models/combo_s123.pt

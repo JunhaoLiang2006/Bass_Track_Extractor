@@ -1,132 +1,90 @@
-# Bass U-Net · Single-GPU Training and Listening
+# Bass Track Extractor
 
-A small spectrogram-mask U-Net that extracts the bass track from a music mixture, trained on MUSDB18-HQ. The project contains:
+Extracts the bass line from a song, and optionally a backing track without the bass, so a bass player can transcribe the line or practise along. The model is trained on MUSDB18-HQ (100 training songs) and scores 3.65 dB SI-SDR on the 50 MUSDB18-HQ test songs, against −2.68 dB for a 200 Hz low-pass filter.
+
+## Model
+
+- **Input**: the song is converted to 16 kHz mono and cut into 4 s windows (50% overlap). A 2048-point STFT (hop 256) gives a complex spectrum X; the network sees log(1 + |X|) of the lowest 256 bins (0–2 kHz).
+- **Network**: a spectrogram U-Net (8.35M parameters) that predicts a bass mask M in [0, 1]. Five levels with 32, 64, 128, 256 and 256 channels and a 256-channel bottleneck; each level has two 3×3 convolutions with GroupNorm and LeakyReLU, max pooling going down and transposed convolutions going up, with skip connections. The mask is 0 above 2 kHz.
+- **Output**: the estimated bass is the inverse STFT of M·X (mixture phase); overlapping windows are cross-faded with Hann weights.
+- **Final model**: three U-Nets trained with different seeds (42, 7, 123); their masks are averaged, a gate silences stretches where the estimate is more than 40 dB below the mixture, and a +4.7 dB gain restores the level.
+- **Training**: loss = L1 on magnitudes raised to the power 0.3 − 0.05 × SI-SDR of the waveform; AdamW (weight decay 0.05), learning rate 3e-4 cosine-decayed to 1e-5 over 80 epochs of 2,048 random clips (batch 8), EMA of the weights (decay 0.9995). Augmentation: remixing stems from different songs with random gains and signs, random left/right balance, ±2-semitone speed change and shelving EQ.
 
 | File | Purpose |
 |---|---|
-| `model.py` | U-Net (1,940,817 parameters), STFT and inverse STFT |
-| `data.py` | Song validation, train/validation split, cache, random clips and bass-gain augmentation |
-| `train.py` | Training in `one`, `tiny` and `full` modes, including fine-tuning |
-| `extract.py` | Extract bass from a local WAV, FLAC or MP3 file |
-| `baseline.py` | Low-pass filter baseline: tune the cutoff, score the test split, extract audio |
-| `make_report_figures.py` | Reproduce the spectrogram and learning-curve figures of the progress report |
-| `get_dataset_stats.py` | Print the song counts, hours and clip counts of the training and validation sets |
+| `audio.py` | Constants (16 kHz, 4 s, STFT) and audio decoding (WAV, FLAC, MP3, ...) |
+| `data.py` | Song split, stem cache, training clips and augmentation |
+| `model.py` | U-Net, mask ensemble and leakage gate |
+| `metrics.py` | Losses, SI-SDR, leakage, evaluation |
+| `train.py` | Training |
+| `extract.py` | Command-line extraction |
+| `batch_extract.py` | The extractor window (source of `BassExtractor.exe`) |
+| `build_exe.ps1` | Builds `BassExtractor.exe` |
+| `models/` | Weights of the three final U-Nets (about 33 MB each) |
 
-## Installation
+## Using BassExtractor.exe
 
-This project uses Python 3.14 in a virtual environment in the project folder. First, use the [official PyTorch installation page](https://pytorch.org/get-started/locally/) to choose the CUDA build of PyTorch for Windows, pip, and your local driver, then install the remaining dependencies. Run the following commands in PowerShell.
+Download `BassExtractor.exe` (Windows, about 330 MB) from the [Releases](https://github.com/JunhaoLiang2006/Bass_Track_Extractor/releases) page of this repository; it is not stored in the repository itself, as it exceeds GitHub's 100 MB file limit.
 
-```powershell
-python -m pip install -r requirements.txt
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
-```
+1. Put `BassExtractor.exe` in a folder with your .mp3, .flac or .wav files (it looks only in that folder, not in subfolders), and double-click it.
+2. Optionally choose another folder with **Change folder...**.
+3. Tick the tracks to create: **Bass track** (`name_bass.wav`) and/or **No-bass track** (`name_no_bass.wav`), then press **Start**.
+4. The files are written to a `bass_extraction` subfolder, at each song's own sample rate. Existing outputs are skipped, never overwritten.
 
-For GPU training, the last value should be True.
+The .exe runs on the CPU and needs no Python; on a 16-thread CPU it takes about 15 s per minute of audio. Without the .exe, the same window opens with `python batch_extract.py`.
 
-## Data
+## Setup
 
-Download the official uncompressed MUSDB18-HQ release (WAV). The examples below use `E:\musdb18hq`, which should contain `train/<song name>/` and `test/<song name>/`, each with `mixture.wav`, `bass.wav`, `drums.wav`, `vocals.wav`, and `other.wav`.
-
-Training only reads the 100 songs under `train`. The 50 songs under `test` are reserved for the final evaluation. The first run checks every song and caches its mixture and bass as mono 16 kHz audio. By default, the cache is the `cache` folder in the current directory; change it with `--cache`. The cache takes several GB, so keep it outside a synced folder such as OneDrive if possible.
-
-## Run in Order
-
-If you have only downloaded some of the songs, start with `one` and `tiny`. They accept at least two complete songs and hold out about 15% (at least one song) for independent validation. `full` requires all 100 songs in the official training directory.
+Python 3.11 and PyTorch (a CUDA build for training):
 
 ```powershell
-python train.py one  --data "E:\musdb18hq" --run runs/one
-python train.py tiny --data "E:\musdb18hq" --run runs/tiny
-python train.py full --data "E:\musdb18hq" --run runs/full
+pip install -r requirements.txt
 ```
 
-Choose an empty run directory each time. Add `--device cpu` if no GPU is available.
+Training needs [MUSDB18-HQ](https://sigsep.github.io/datasets/musdb.html) (`train/` and `test/` folders). The first run caches the songs at 16 kHz in `--cache` (about 7 GB, plus 12 GB for the stereo copy used by the channel augmentation).
 
-### Fitting checks: `one` and `tiny`
+## Commands
 
-`one` fixes a single clip that contains bass and runs 25 steps per epoch for at most 20 epochs. `tiny` fixes 8 clips and runs 25 steps per epoch for at most 60 epochs. Both train from scratch and compute the validation loss on one fixed clip from each held-out validation song.
-
-On the training clips, `recoverable_fraction` is how much of the reducible magnitude error is removed relative to an all-zero output, and `fraction_beating_mix` is the share of active clips whose SI-SDR beats the original mixture. The single clip requires the former to reach 0.8 and the eight clips require 0.6; in both cases the latter must exceed one half. Move on to the next stage only after you see `PASSED`. You can use `extract.py` to load a small-set model and listen to the corresponding training song.
-
-### Full training
-
-`full` samples 2,048 random clips per epoch (`--clips-per-epoch`) and updates with an effective batch size of 8. The default physical batch is 2; use `--batch 1` if GPU memory runs out. The default learning rate is 3e-4 (`--lr`). It is halved after 4 and 8 epochs without a 0.1 dB improvement.
-
-Each epoch evaluates every non-overlapping complete 4-second clip of the 15 validation songs, computing the linear-magnitude L1 loss and the per-song mean SI-SDR. Training runs for at most 80 epochs (`--epochs`) and stops early after 12 consecutive epochs without a 0.1 dB improvement.
-
-Each run saves `best.pt`, `last.pt`, `history.csv`, `split.json`, and `experiment.json`. The clip lists in `experiment.json` are indexed by the song order in `split.json`, and start positions are in 16 kHz samples.
-
-### Loss options and bass-gain augmentation
-
-The training loss is the L1 distance between magnitude spectrograms. `--si-sdr-weight` adds that coefficient times the negative waveform SI-SDR, computed on clips that contain bass; the default 0 uses L1 alone.
-
-By default, `full` mode randomly changes the bass volume of 25% of training clips. `--bass-gain-prob` sets this probability; `--bass-gain-range 0.5` means each selected clip draws a linear amplitude gain uniformly between 0.5 and 1.5. The input becomes mixture + (gain − 1) × bass and the target becomes gain × bass. The anti-clipping gain is applied to both. Validation, `one`, and `tiny` keep the original pairs. Set `--bass-gain-prob 0` to train without augmentation.
-
-### Fine-tuning
-
-`--init-from` starts `full` training from an existing checkpoint with a fresh Adam optimizer; the default learning rate then becomes 3e-5. Use the same `--data` and `--seed` as the source run, otherwise the validation split could contain songs the source model was trained on, and training stops with an error. Before the first epoch, the starting checkpoint is evaluated and saved to `initial_validation.json`.
-
-The three stages in the progress report were trained with earlier versions of this code. With the current code, they can be approximately reproduced with:
+Extract the bass and the backing track of one song with the final model:
 
 ```powershell
-# Stage 1: L1 loss from scratch
-python train.py full --data "E:\musdb18hq" --run runs/full --bass-gain-prob 0
-# Stage 2: add the SI-SDR term
-python train.py full --data "E:\musdb18hq" --run runs/ft_sisdr005 --init-from runs/full/best.pt --si-sdr-weight 0.005 --epochs 12 --bass-gain-prob 0
-# Stage 3: add bass-gain augmentation
-python train.py full --data "E:\musdb18hq" --run runs/ft005_bassgain25 --init-from runs/ft_sisdr005/best.pt --si-sdr-weight 0.005 --lr 1e-5 --epochs 20
+python extract.py --checkpoint models\combo_s42.pt models\combo_s7.pt models\combo_s123.pt --gate-db -40 --gain-db 4.7 --input "song.mp3" --output song_bass.wav --backing song_backing.wav
 ```
 
-## View the Loss Each Epoch
-
-Open another terminal in the same environment and run the following command from the project directory. Open the local address shown in the terminal and go to the `loss` chart under Scalars to see training and validation together. The chart is written and refreshed after each epoch's validation; `history.csv` and the training terminal update at the same time.
+Train the three final models on all 100 training songs (about 20 minutes each on an RTX 3080); add `--resume` to continue an interrupted run:
 
 ```powershell
-tensorboard --logdir runs --reload_interval 2
+foreach ($seed in 42, 7, 123) {
+    python train.py --data D:\musdb18hq --cache D:\bassunet_cache --run runs\final\combo_s$seed --all-songs --epochs 80 --ema 0.9995 --flip --channel-prob 0.5 --speed-prob 0.5 --eq-prob 0.5 --compress 0.3 --si-sdr-weight 0.05 --seed $seed
+}
+python batch_extract.py --export-models models
 ```
 
-## Input Local Audio, Output Bass
+The last line copies the weights of `runs\final\combo_s*\last.pt` into `models\`. Cross-validation, as used to choose the settings, trains one network per fold with the same options, replacing `--all-songs` by `--folds 5 --fold k` (k = 0 to 4); each epoch then logs the validation scores to `history.csv` and TensorBoard (`tensorboard --logdir runs`).
+
+Rebuild the .exe (CPU-only PyTorch in its own virtual environment; the weights of `models\` are bundled):
 
 ```powershell
-python extract.py --checkpoint runs/ft005_bassgain25/best.pt --input "D:\Music\song.mp3" --output "listening/song_bass.wav"
+.\build_exe.ps1 -Python <path to a Python 3.11 python.exe>
 ```
 
-The same interface supports WAV, FLAC, and MP3. The output is a 16 kHz mono 24-bit PCM WAV. Long audio is processed in 4-second windows with 50% overlap and weighted overlap-add, keeping the length of the resampled input. Existing output files are not overwritten. You can pass `--device cpu`. Model weights are produced by training and are not stored in the repository.
+## Dataset and citation
 
-## Low-Pass Baseline
+The model is trained and evaluated on [MUSDB18-HQ](https://sigsep.github.io/datasets/musdb.html), whose tracks may only be used for academic purposes (each track keeps its own licence, many of them Creative Commons BY-NC-SA). The weights in `models/` and the .exe are therefore for non-commercial, academic use only, and no dataset audio is included in this repository. If you use this code or the weights, please cite the dataset as its authors ask:
 
-The baseline is a 4th-order Butterworth low-pass filter applied with zero phase. `tune` chooses the cutoff from 80, 120, 160, 200, 300 and 400 Hz on the validation clips of a `full` run and saves it to `runs/baseline/validation.json`. `test` scores that cutoff once on the 50 official test songs. Add `--checkpoint` to either command to score a U-Net on exactly the same clips. `extract` writes the low-pass version of a local file for listening. Run `tune` first; `test` and `extract` use the cutoff it saves.
+> Z. Rafii, A. Liutkus, F.-R. Stöter, S. I. Mimilakis, and R. Bittner, "MUSDB18-HQ - an uncompressed version of MUSDB18," Aug. 2019. doi: [10.5281/zenodo.3338373](https://doi.org/10.5281/zenodo.3338373)
 
-```powershell
-python baseline.py tune --data "E:\musdb18hq" --run runs/full --checkpoint runs/ft005_bassgain25/best.pt
-python baseline.py test --data "E:\musdb18hq" --checkpoint runs/ft005_bassgain25/best.pt
-python baseline.py extract --input "D:\Music\song.mp3" --output "listening/song_lowpass.wav"
+```bibtex
+@misc{musdb18-hq,
+  author       = {Rafii, Zafar and
+                  Liutkus, Antoine and
+                  Stöter, Fabian-Robert and
+                  Mimilakis, Stylianos Ioannis and
+                  Bittner, Rachel},
+  title        = {MUSDB18-HQ - an uncompressed version of MUSDB18},
+  month        = aug,
+  year         = 2019,
+  doi          = {10.5281/zenodo.3338373},
+  url          = {https://doi.org/10.5281/zenodo.3338373}
+}
 ```
-
-## Report Figures and Data Statistics
-
-`make_report_figures.py` redraws three figures of the progress report and saves them to `figures/`:
-
-| Output | Content | Needs |
-|---|---|---|
-| `sample.pdf` | Spectrograms of one cleaned training clip (mixture and bass) | cache, checkpoint |
-| `qualitative.pdf` | True bass, low-pass output, U-Net output and predicted mask for one validation clip | cache, checkpoint |
-| `curves.pdf` | Stage 1 loss curves and validation SI-SDR of every training stage | `history.csv` of each run |
-
-```powershell
-python make_report_figures.py                 # all three figures
-python make_report_figures.py --only curves   # learning curves only; no checkpoint or cache needed
-```
-
-The learning curves read Stages 1 to 3 from `--curve-runs` (default: `runs/full`, `runs/ft_sisdr005`, `runs/ft005_bassgain25`), the abandoned silent-bass run from `--removed-run` (default: `runs/full_no_bass`) and the low-pass score from `--baseline` (default: `runs/baseline/validation.json`). A missing removed run or baseline file is skipped. Run `python make_report_figures.py --help` for the other options.
-
-`get_dataset_stats.py` reads `runs/full/split.json` and the cache, and prints for each split the number of songs, the total hours, the number of non-overlapping 4-second clips and, for validation, the clips that contain bass.
-
-```powershell
-python get_dataset_stats.py
-```
-
-## Data Source
-
-Z. Rafii, A. Liutkus, F.-R. Stöter, S. I. Mimilakis, and R. Bittner, "MUSDB18-HQ – an uncompressed version of MUSDB18," Zenodo, 2019, doi: [10.5281/zenodo.3338373](https://doi.org/10.5281/zenodo.3338373).
-
-MUSDB18-HQ may only be used for academic and educational purposes. This repository does not include any audio or trained weights.
